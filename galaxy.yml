@@ -1,0 +1,29 @@
+namespace: sabuhish
+name: openvas
+version: 0.1.0
+readme: README.md
+authors:
+  - sabuhish (https://github.com/sabuhish)
+description: >-
+  Manage OpenVAS / Greenbone (gvmd) over GMP, using TLS with SNI and full
+  certificate verification (works behind reverse proxies) or the local unix socket.
+license:
+  - GPL-3.0-or-later
+tags:
+  - openvas
+  - greenbone
+  - gvm
+  - security
+  - vulnerability
+  - scanning
+dependencies: {}
+repository: https://github.com/sabuhish/ansible-collection-openvas
+documentation: https://github.com/sabuhish/ansible-collection-openvas#readme
+issues: https://github.com/sabuhish/ansible-collection-openvas/issues
+build_ignore:
+  - .venv
+  - .collections
+  - .claude
+  - .pytest_cache
+  - tests/output
+  - "*.tar.gz"
