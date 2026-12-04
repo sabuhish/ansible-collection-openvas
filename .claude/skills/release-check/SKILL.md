@@ -24,9 +24,9 @@ change repository visibility yourself. The user does that after reading the repo
 
 ## 3. Quality
 ```bash
-PYTHONPATH=.collections .venv/bin/python -m pytest tests/unit -q
-.venv/bin/ansible-test sanity --venv --python 3.12
-.venv/bin/ansible-test units --venv --python 3.12
+make test
+make sanity
+make units
 ```
 - All must pass. The GitHub Actions run on the release commit must pass too (`gh run list`).
 - Run `/security-review` on the changes since the last release.

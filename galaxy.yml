@@ -22,8 +22,10 @@ documentation: https://github.com/sabuhish/ansible-collection-openvas#readme
 issues: https://github.com/sabuhish/ansible-collection-openvas/issues
 build_ignore:
   - .venv
-  - .collections
   - .claude
   - .pytest_cache
   - tests/output
   - "*.tar.gz"
+  - Makefile
+  - pyproject.toml
+  - uv.lock

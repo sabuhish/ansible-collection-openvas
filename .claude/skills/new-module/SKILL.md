@@ -48,9 +48,9 @@ copy its structure. Don't invent a new pattern.
 
 ## 6. Check
 ```bash
-PYTHONPATH=.collections .venv/bin/python -m pytest tests/unit -q
-.venv/bin/ansible-doc -M plugins/modules sabuhish.openvas.<name>
-.venv/bin/ansible-test sanity --venv --python 3.12   # needs the ansible_collections/... path
+make test
+make sanity
+uv run ansible-doc -M plugins/modules sabuhish.openvas.<name>
 ```
 Then review with pr-review-toolkit (code-reviewer, silent-failure-hunter). Stage the files and suggest
 a commit message. The user commits.
