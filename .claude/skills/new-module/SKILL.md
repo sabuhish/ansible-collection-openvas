@@ -27,7 +27,17 @@ copy its structure. Don't invent a new pattern.
   differs → `exit_json(changed=..., <kind>=...)`. In check mode, do the lookups but skip writes.
 - `state: absent` moves the object to the trash and never empties it. A missing object means
   `changed=False`.
-- Catch `GmpError` and call `module.fail_json(msg=str(error))`.
+- `gmp.py` lets python-gvm's errors after login pass through. The module catches them itself, around
+  the whole session, so the playbook user gets a clean failure instead of a traceback:
+  ```python
+  try:
+      with gmp_session(module.params) as gvmd:
+          ...
+  except (GmpError, GvmError, OSError) as exc:
+      module.fail_json(msg=str(exc), exception=traceback.format_exc())
+  ```
+  `OSError` covers a dropped TLS connection or timeout, and local file errors. `str(exc)` is the
+  real error either way, so nothing gets mislabeled.
 - Type hints, no unnecessary comments, short functions.
 
 ## 3. Register it

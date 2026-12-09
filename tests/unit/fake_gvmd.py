@@ -31,6 +31,7 @@ class FakeGvmd:
         self.hang_up_on: str | None = None
         self.ignore: str | None = None
         self.fail: dict[str, tuple[str, str]] = {}  # command tag -> (status, status_text) to answer with
+        self.max_rows = 1000  # gvmd's "Max Rows Per Page": the cap for rows=-1
         self.params: dict[str, Any] = {}
         self._server: socketserver.BaseServer | None = None
 
@@ -92,16 +93,33 @@ class FakeGvmd:
     def _get(self, tag: str, kind: str, command: ET.Element) -> ET.Element:
         objects = self.objects.get(kind, {})
         object_id = command.get(f"{kind}_id")
+        filter_string = command.get("filter", "")
         if object_id:
             if object_id not in objects:
                 return reply(tag, "404", f"Failed to find {kind} '{object_id}'")
             found = [objects[object_id]]
         else:
-            name = re.search(r'name="([^"]*)"', command.get("filter", ""))
-            found = [obj for obj in objects.values() if name is None or name.group(1) in obj.findtext("name", "")]
+            name = re.search(r'name="([^"]*)"', filter_string)
+            found = [
+                obj
+                for obj in objects.values()
+                if name is None or name.group(1).lower() in obj.findtext("name", "").lower()
+            ]
+        sent = found[: self._rows(filter_string)]
         response = reply(tag)
-        response.extend(found)
+        response.extend(sent)
+        count = ET.SubElement(response, f"{kind}_count")
+        count.text = str(len(objects))
+        ET.SubElement(count, "filtered").text = str(len(found))
+        ET.SubElement(count, "page").text = str(len(sent))
         return response
+
+    def _rows(self, filter_string: str) -> int:
+        rows = re.search(r"rows=(-?\d+)", filter_string)
+        if rows is None:
+            return 10
+        wanted = int(rows.group(1))
+        return self.max_rows if wanted < 0 else min(wanted, self.max_rows)
 
     def _start(self, server: Any, context: ssl.SSLContext | None) -> None:
         server.daemon_threads = True

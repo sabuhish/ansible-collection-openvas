@@ -8,11 +8,13 @@ import os
 import socket
 import ssl
 import tempfile
+import traceback
 from contextlib import contextmanager
 from unittest import mock
 
 import pytest
 from ansible.module_utils import basic
+from gvm.errors import GvmError, RequiredArgument
 
 from ansible_collections.sabuhish.openvas.plugins.module_utils import gmp
 from ansible_collections.sabuhish.openvas.plugins.module_utils.gmp import (
@@ -113,7 +115,7 @@ def test_gvmd_closing_the_connection(fake):
 
 def test_gvmd_not_answering(fake):
     fake.ignore = "authenticate"
-    with pytest.raises(GmpError, match="did not answer within 1 seconds"):
+    with pytest.raises(GmpError, match="did not answer within 1 second$"):
         with gmp_session({**fake.params, "timeout": 1}):
             pass
 
@@ -132,9 +134,11 @@ def test_tls_rejects_an_untrusted_certificate(tls_fake):
 
 
 def test_tls_rejects_a_certificate_for_another_name(tls_fake):
-    with pytest.raises(GmpError, match="cannot verify the TLS certificate of 127.0.0.1"):
+    with pytest.raises(GmpError, match="cannot verify the TLS certificate of 127.0.0.1") as error:
         with gmp_session({**tls_fake.params, "host": "127.0.0.1"}):
             pass
+    assert "Set host to a name that the certificate is issued for" in str(error.value)
+    assert "cafile" not in str(error.value)
 
 
 def test_tls_connection_refused():
@@ -198,8 +202,7 @@ def test_password_never_appears_in_errors(fake, setup):
     with pytest.raises(GmpError) as error:
         with gmp_session(params):
             pass
-    assert "S3cret-Pa55" not in str(error.value)
-    assert error.value.__cause__ is None
+    assert "S3cret-Pa55" not in "".join(traceback.format_exception(error.value))
 
 
 def test_tls_reconnects_after_the_version_check(tls_fake):
@@ -234,7 +237,7 @@ def test_tls_handshake_not_answered():
         silent.bind(("127.0.0.1", 0))
         silent.listen()
         params = {**_unused_params(), "host": "127.0.0.1", "port": silent.getsockname()[1], "timeout": 1}
-        with pytest.raises(GmpError, match="did not answer within 1 seconds"):
+        with pytest.raises(GmpError, match="did not answer within 1 second$"):
             with gmp_session(params):
                 pass
 
@@ -257,6 +260,109 @@ def test_cafile_problems_name_the_cafile(tls_fake, tmp_path, problem):
             pass
     assert str(cafile) in str(error.value)
     assert "socket" not in str(error.value)
+
+
+def test_cafile_that_is_not_a_certificate(tls_fake, tmp_path):
+    cafile = tmp_path / "ca.pem"
+    cafile.write_text("not a certificate\n")
+    with pytest.raises(GmpError, match=f"cannot load cafile {cafile}"):
+        with gmp_session({**tls_fake.params, "cafile": str(cafile)}):
+            pass
+
+
+def test_connection_errors_keep_the_original_cause(tls_fake):
+    with pytest.raises(GmpError) as error:
+        with gmp_session({**tls_fake.params, "cafile": None}):
+            pass
+    assert isinstance(error.value.__cause__, ssl.SSLCertVerificationError)
+
+
+def test_tcp_permission_error_does_not_mention_a_socket(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    params = {**_unused_params(), "host": "gvmd.example", "port": 9390}
+    with pytest.raises(GmpError, match="cannot connect to gvmd at gvmd.example:9390: Permission denied") as error:
+        with gmp_session(params):
+            pass
+    assert "socket" not in str(error.value)
+
+
+def test_login_during_a_server_error_is_reported_as_a_login_problem(fake):
+    fake.fail["authenticate"] = ("503", "Service temporarily down")
+    with pytest.raises(GmpError, match=r"login to gvmd as 'admin' failed: Service temporarily down \(status 503\)"):
+        with gmp_session(fake.params):
+            pass
+
+
+def test_server_error_after_login_is_a_refusal(fake):
+    fake.fail["get_targets"] = ("503", "Service temporarily down")
+    with pytest.raises(GmpError, match=r"gvmd refused the request: Service temporarily down \(status 503\)"):
+        with gmp_session(fake.params) as gvmd:
+            gvmd.find("target", "web")
+
+
+def test_losing_the_connection_after_login_passes_through(fake):
+    fake.hang_up_on = "get_targets"
+    with pytest.raises(GvmError, match="Remote closed the connection"):
+        with gmp_session(fake.params) as gvmd:
+            gvmd.find("target", "web")
+
+
+def test_errors_in_the_callers_code_pass_through(fake):
+    with pytest.raises(FileNotFoundError):
+        with gmp_session(fake.params):
+            open(os.path.join(tempfile.gettempdir(), "no-such-dir", "no-such-file"))
+
+
+def test_python_gvm_argument_errors_pass_through(fake):
+    with pytest.raises(RequiredArgument):
+        with gmp_session(fake.params) as gvmd:
+            gvmd.gmp.get_target("")
+
+
+def test_find_returns_all_rows_beyond_the_default_page(fake):
+    for number in range(15):
+        fake.add("target", f"web-{number}")
+    with gmp_session(fake.params) as gvmd:
+        assert gvmd.find("target", "web-14") is not None
+        assert gvmd.find("target", "web") is None
+
+
+def test_find_fails_when_gvmd_caps_the_rows(fake):
+    fake.max_rows = 2
+    for number in range(3):
+        fake.add("target", f"web-{number}")
+    with pytest.raises(GmpError, match="gvmd sent only 2 of the 3 targets that match 'web'.*Max Rows Per Page"):
+        with gmp_session(fake.params) as gvmd:
+            gvmd.find("target", "web")
+
+
+def test_find_compares_case_exactly(fake):
+    fake.add("target", "web")
+    with gmp_session(fake.params) as gvmd:
+        assert gvmd.find("target", "WEB") is None
+
+
+def test_resolve_id_accepts_an_uppercase_uuid(fake):
+    port_list = fake.add("port_list", "All IANA assigned TCP")
+    with gmp_session(fake.params) as gvmd:
+        assert gvmd.resolve_id("port_list", port_list.upper()) == port_list
+
+
+def test_resolve_id_treats_a_uuid_with_a_newline_as_a_name(fake):
+    port_list = fake.add("port_list", "All IANA assigned TCP")
+    with pytest.raises(GmpError, match="does not exist"):
+        with gmp_session(fake.params) as gvmd:
+            gvmd.resolve_id("port_list", port_list + "\n")
+    assert fake.commands[-1].get("port_list_id") is None
+
+
+@pytest.mark.parametrize("timeout", [0, -5])
+def test_gmp_module_requires_a_positive_timeout(capsys, timeout):
+    result = _fail_module(capsys, {"socket_path": "/run/gvmd/gvmd.sock", "timeout": timeout}, {})
+    assert result["msg"] == f"timeout must be at least 1 second, got {timeout}"
 
 
 def test_gmp_module_reads_credentials_from_the_environment(monkeypatch):
