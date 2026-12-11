@@ -332,8 +332,8 @@ def test_find_returns_all_rows_beyond_the_default_page(fake):
 
 def test_find_fails_when_gvmd_caps_the_rows(fake):
     fake.max_rows = 2
-    for number in range(3):
-        fake.add("target", f"web-{number}")
+    for copy in range(3):
+        fake.add("target", "web", comment=f"copy {copy}")
     with pytest.raises(GmpError, match="gvmd sent only 2 of the 3 targets that match 'web'.*Max Rows Per Page"):
         with gmp_session(fake.params) as gvmd:
             gvmd.find("target", "web")
