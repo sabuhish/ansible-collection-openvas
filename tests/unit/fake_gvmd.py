@@ -24,6 +24,17 @@ TARGET_REFERENCES = {
 }
 CHANGEABLE_IN_USE = {"name", "comment", "alive_tests"}  # checked against gvmd 26.46 (GMP 22.7)
 
+COMMANDS = {
+    "create_target",
+    "modify_target",
+    "delete_target",
+    "create_port_list",
+    "modify_port_list",
+    "delete_port_list",
+    "create_port_range",
+    "delete_port_range",
+}
+
 
 def reply(command: str, status: str = "200", text: str = "OK", **attributes: str) -> ET.Element:
     return ET.Element(f"{command}_response", status=status, status_text=text, **attributes)
@@ -42,7 +53,7 @@ class FakeGvmd:
         self.ignore: str | None = None
         self.fail: dict[str, tuple[str, str]] = {}  # command tag -> (status, status_text) to answer with
         self.max_rows = 1000  # gvmd's "Max Rows Per Page": the cap for rows=-1
-        self.used_by: dict[str, list[str]] = {}  # object id -> names of the tasks that use it
+        self.used_by: dict[str, list[str]] = {}  # object id -> names of the tasks or targets that use it
         self.trash: dict[str, dict[str, ET.Element]] = {}
         self.params: dict[str, Any] = {}
         self._server: socketserver.BaseServer | None = None
@@ -68,6 +79,18 @@ class FakeGvmd:
             "ssh_port": obj.findtext("ssh_credential/port"),
             **{reference: obj.find(reference).get("id") for reference in TARGET_REFERENCES},
         }
+
+    def add_port_list(self, name: str, ports: str = "T:80", predefined: str = "0") -> str:
+        """Ports are like T:22,80-90,U:53."""
+        port_list_id = self.add("port_list", name, comment="", predefined=predefined)
+        for kind, start, end in _port_ranges(ports):
+            self._add_range(port_list_id, kind, start, end)
+        return port_list_id
+
+    def ports(self, port_list_id: str) -> list[str]:
+        """A stored port list's ranges like 'tcp 80-90', for assertions."""
+        ranges = self.objects["port_list"][port_list_id].findall("port_ranges/port_range")
+        return sorted(f"{r.findtext('type')} {r.findtext('start')}-{r.findtext('end')}" for r in ranges)
 
     def serve_unix(self, path: str) -> None:
         self._start(socketserver.ThreadingUnixStreamServer(path, _Handler), None)
@@ -113,7 +136,7 @@ class FakeGvmd:
         listing = re.fullmatch(r"get_(\w+)s", tag)
         if listing:
             return self._get(tag, listing.group(1), command)
-        if tag in ("create_target", "modify_target", "delete_target"):
+        if tag in COMMANDS:
             return getattr(self, f"_{tag}")(command)
         return reply(tag, "400", "Bogus command name")
 
@@ -166,6 +189,62 @@ class FakeGvmd:
             self.trash.setdefault("target", {})[target_id] = target
         return reply(tag)
 
+    def _create_port_list(self, command: ET.Element) -> ET.Element:
+        tag = command.tag
+        name = command.findtext("name", "")
+        if any(obj.findtext("name") == name for obj in self.objects.get("port_list", {}).values()):
+            return reply(tag, "400", "Port list exists already")
+        port_list_id = self.add_port_list(name, command.findtext("port_range", ""))
+        self.objects["port_list"][port_list_id].find("comment").text = command.findtext("comment", "")
+        return reply(tag, "201", "OK, resource created", id=port_list_id)
+
+    def _modify_port_list(self, command: ET.Element) -> ET.Element:
+        port_list = self.objects["port_list"][command.get("port_list_id", "")]
+        if port_list.findtext("predefined") == "1":
+            return reply(command.tag, "400", "Permission denied")
+        for field in ("name", "comment"):  # gvmd clears the one that is not sent
+            port_list.find(field).text = command.findtext(field, "")
+        return reply(command.tag)
+
+    def _delete_port_list(self, command: ET.Element) -> ET.Element:
+        port_list_id = command.get("port_list_id", "")
+        if self.used_by.get(port_list_id):
+            return reply(command.tag, "400", "Port list is in use")
+        self.trash.setdefault("port_list", {})[port_list_id] = self.objects["port_list"].pop(port_list_id)
+        return reply(command.tag)
+
+    def _create_port_range(self, command: ET.Element) -> ET.Element:
+        port_list_id = command.find("port_list").get("id", "")
+        kind = command.findtext("type", "").lower()
+        start, end = int(command.findtext("start", "")), int(command.findtext("end", ""))
+        if self.used_by.get(port_list_id):
+            return reply(command.tag, "400", "Port list is in use")
+        for node in self.objects["port_list"][port_list_id].findall("port_ranges/port_range"):
+            if node.findtext("type") == kind and start <= int(node.findtext("end")) and int(node.findtext("start")) <= end:
+                return reply(command.tag, "400", "New range overlaps an existing range")
+        range_id = self._add_range(port_list_id, kind, start, end)
+        return reply(command.tag, "201", "OK, resource created", id=range_id)
+
+    def _delete_port_range(self, command: ET.Element) -> ET.Element:
+        """Works even while the port list is in use, like gvmd 26.46."""
+        for port_list in self.objects["port_list"].values():
+            for node in port_list.findall("port_ranges/port_range"):
+                if node.get("id") == command.get("port_range_id"):
+                    port_list.find("port_ranges").remove(node)
+                    return reply(command.tag)
+        return reply(command.tag, "404", "Failed to find port range")
+
+    def _add_range(self, port_list_id: str, kind: str, start: int, end: int) -> str:
+        port_list = self.objects["port_list"][port_list_id]
+        ranges = port_list.find("port_ranges")
+        if ranges is None:
+            ranges = ET.SubElement(port_list, "port_ranges")
+        range_id = str(uuid.uuid4())
+        node = ET.SubElement(ranges, "port_range", id=range_id)
+        for field, value in (("start", start), ("end", end), ("type", kind)):
+            ET.SubElement(node, field).text = str(value)
+        return range_id
+
     def _missing_reference(self, tag: str, command: ET.Element) -> ET.Element | None:
         for reference, kind in TARGET_REFERENCES.items():
             node = command.find(reference)
@@ -208,21 +287,25 @@ class FakeGvmd:
             found = [obj for obj in objects.values() if name is None or name.group(1) == obj.findtext("name")]
         sent = found[: self._rows(filter_string)] if not object_id else found
         response = reply(tag)
-        response.extend(self._with_usage(obj, command.get("tasks") == "1") for obj in sent)
+        response.extend(self._with_usage(obj, command) for obj in sent)
         count = ET.SubElement(response, f"{kind}_count")
         count.text = str(len(objects))
         ET.SubElement(count, "filtered").text = str(len(found))
         ET.SubElement(count, "page").text = str(len(sent))
         return response
 
-    def _with_usage(self, obj: ET.Element, with_tasks: bool) -> ET.Element:
+    def _with_usage(self, obj: ET.Element, command: ET.Element) -> ET.Element:
         shown = copy.deepcopy(obj)
-        tasks = self.used_by.get(obj.get("id", ""), [])
-        ET.SubElement(shown, "in_use").text = "1" if tasks else "0"
-        if with_tasks:
-            listing = ET.SubElement(shown, "tasks")
-            for task in tasks:
-                ET.SubElement(ET.SubElement(listing, "task", id=str(uuid.uuid4())), "name").text = task
+        users = self.used_by.get(obj.get("id", ""), [])
+        ET.SubElement(shown, "in_use").text = "1" if users else "0"
+        user_kind = "target" if obj.tag == "port_list" else "task"
+        if command.get(f"{user_kind}s") == "1":
+            listing = ET.SubElement(shown, f"{user_kind}s")
+            for user in users:
+                ET.SubElement(ET.SubElement(listing, user_kind, id=str(uuid.uuid4())), "name").text = user
+        ranges = shown.find("port_ranges")
+        if ranges is not None and command.get("details") != "1":
+            shown.remove(ranges)
         return shown
 
     def _rows(self, filter_string: str) -> int:
@@ -250,6 +333,18 @@ class FakeGvmd:
             "timeout": 5,
             **connection,
         }
+
+
+def _port_ranges(ports: str) -> list[tuple[str, int, int]]:
+    ranges = []
+    kind = "tcp"
+    for part in ports.split(","):
+        if ":" in part:
+            letter, part = part.split(":")
+            kind = {"T": "tcp", "U": "udp"}[letter]
+        start, dash, end = part.partition("-")
+        ranges.append((kind, int(start), int(end or start)))
+    return ranges
 
 
 class _Handler(socketserver.BaseRequestHandler):

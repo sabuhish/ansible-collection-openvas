@@ -1,4 +1,5 @@
 requires_ansible: ">=2.17.0"
 action_groups:
   gmp:
+    - port_list
     - target
